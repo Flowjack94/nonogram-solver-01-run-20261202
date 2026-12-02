@@ -41,9 +41,20 @@ function parsePuzzle(text: string): Puzzle {
 //   suf[i][j]: blocks j..k-1 fit within cells [i..n)
 // A cell is possibly empty iff some split j has pre[p][j] and suf[p+1][j]; it is
 // possibly filled iff some block j has a feasible start s covering it.
+//
+// Work accounting: every probe trial costs 1 work unit, every search branch 3.
+// `work` is shared across the whole run (one global cap) so the set's total
+// wall stays bounded; each puzzle also has its own cap, so one hard puzzle
+// cannot eat the whole run. No clock is ever read: the budgets are counts, so
+// two runs write identical bytes.
+
+const WORK_PER_BRANCH = 3;
+const PUZZLE_WORK_CAP = 25000;
+const GLOBAL_WORK_CAP = 100000;
 
 class Solver {
   puzzle: Puzzle;
+  work: { used: number; max: number };
   w: number;
   h: number;
   private maxN: number;
@@ -60,8 +71,9 @@ class Solver {
   private chA: number[];
   private chB: number[];
 
-  constructor(puzzle: Puzzle) {
+  constructor(puzzle: Puzzle, work: { used: number; max: number }) {
     this.puzzle = puzzle;
+    this.work = work;
     this.w = puzzle.width;
     this.h = puzzle.height;
     this.maxN = Math.max(this.w, this.h);
@@ -259,12 +271,13 @@ class Solver {
   // adopted, since every cell it forced follows from the now-proven value.
   // When neither value contradicts, the cells both trials forced to the same
   // value are forced anyway (they hold whichever way the cell goes). A trial
-  // that itself solves the grid returns it at once. `trials` counts trial
-  // propagations (the only budget here, so probing is deterministic); when it
-  // runs out, probing stops as "stuck". Returns 1 solved, -1 contradiction,
-  // 0 stuck.
-  probe(grid: Int8Array, trials: { used: number; max: number }): number {
-    const { w, h, rD, cD, chA, chB } = this;
+  // that itself solves the grid returns it at once. Each trial costs 1 work
+  // unit; when the work caps run out, probing stops as "stuck". Returns 1
+  // solved, -1 contradiction, 0 stuck.
+  probe(grid: Int8Array, startUsed: number): number {
+    const { w, h, rD, cD, chA, chB, work } = this;
+    const over = () =>
+      work.used >= work.max || work.used - startUsed >= PUZZLE_WORK_CAP;
     let progress = true;
     while (progress) {
       progress = false;
@@ -272,7 +285,7 @@ class Solver {
         if (grid[idx] !== UNKNOWN) continue;
         const y = Math.floor(idx / w);
         const x = idx % w;
-        if (trials.used + 2 > trials.max) return 0;
+        if (over()) return 0;
         // Trial A: cell filled.
         const trialA = grid.slice();
         trialA[idx] = FILLED;
@@ -280,12 +293,13 @@ class Solver {
         cD.fill(0);
         rD[y] = 1;
         cD[x] = 1;
-        trials.used++;
+        work.used++;
         const ra = this.propagate(trialA, rD, cD, chA);
         if (ra === 1) {
           grid.set(trialA);
           return 1;
         }
+        if (over()) return 0;
         // Trial B: cell empty.
         const trialB = grid.slice();
         trialB[idx] = EMPTY;
@@ -293,7 +307,7 @@ class Solver {
         cD.fill(0);
         rD[y] = 1;
         cD[x] = 1;
-        trials.used++;
+        work.used++;
         const rb = this.propagate(trialB, rD, cD, chB);
         if (rb === 1) {
           grid.set(trialB);
@@ -370,18 +384,22 @@ class Solver {
     return bestCell;
   }
 
-  // Depth-first search with propagation at every node and probing at shallow
-  // depth. `nodes` counts branch attempts (the only search budget: no clock).
-  search(grid: Int8Array, st: { nodes: number; budget: number }, depth: number): Int8Array | null {
-    const { w, h, rD, cD } = this;
-    if (st.nodes > st.budget) return null;
+  // Depth-first search with propagation at every node. Each branch attempt
+  // costs WORK_PER_BRANCH work units; the work caps (per-puzzle and global)
+  // are the only budgets — no clock is read, so the search tree is identical
+  // on every run.
+  search(grid: Int8Array, startUsed: number): Int8Array | null {
+    const { w, h, rD, cD, work } = this;
+    const over = () =>
+      work.used >= work.max || work.used - startUsed >= PUZZLE_WORK_CAP;
+    if (over()) return null;
     const cell = this.pickBranch(grid);
     if (cell < 0) return grid; // fully solved
     const y = Math.floor(cell / w);
     const x = cell % w;
     for (const v of [FILLED, EMPTY]) {
-      st.nodes++;
-      if (st.nodes > st.budget) return null;
+      work.used += WORK_PER_BRANCH;
+      if (over()) return null;
       const child = grid.slice();
       child[cell] = v;
       rD.fill(0);
@@ -391,15 +409,9 @@ class Solver {
       const res = this.propagate(child, rD, cD);
       if (res < 0) continue; // contradiction: try the other value
       if (res === 1) return child;
-      if (depth < 2) {
-        const trials = { used: 0, max: 6000 };
-        const pr = this.probe(child, trials);
-        if (pr < 0) continue;
-        if (pr === 1) return child;
-      }
-      const solved = this.search(child, st, depth + 1);
+      const solved = this.search(child, startUsed);
       if (solved) return solved;
-      if (st.nodes > st.budget) return null;
+      if (over()) return null;
     }
     return null;
   }
@@ -407,7 +419,8 @@ class Solver {
   // Solve one puzzle: propagate, probe, then search. Returns the solved grid,
   // or the propagated partial grid (unknowns empty) if the budgets run out.
   solve(): Int8Array {
-    const { w, h, rD, cD } = this;
+    const { w, h, rD, cD, work } = this;
+    const startUsed = work.used;
     const grid = new Int8Array(w * h).fill(UNKNOWN);
     rD.fill(1);
     cD.fill(1);
@@ -422,17 +435,14 @@ class Solver {
     if (dbg) console.error(`propagate res=${res} unk=${countUnk(grid)} ms=${Date.now() - tStart}`);
     if (res === 1) return grid;
     if (res < 0) return new Int8Array(w * h).fill(EMPTY); // cannot happen: every puzzle is solvable
-    const trials = { used: 0, max: 20000 };
-    const pr = this.probe(grid, trials);
-    if (dbg) console.error(`root probe pr=${pr} trials=${trials.used} unk=${countUnk(grid)} ms=${Date.now() - tStart}`);
+    const pr = this.probe(grid, startUsed);
+    if (dbg) console.error(`root probe pr=${pr} work=${work.used - startUsed} unk=${countUnk(grid)} ms=${Date.now() - tStart}`);
     if (pr === 1) return grid;
     if (pr < 0) return new Int8Array(w * h).fill(EMPTY); // cannot happen
-    const budget = 20000 + 40 * w * h;
-    const st = { nodes: 0, budget };
-    const solved = this.search(grid, st, 0);
+    const solved = this.search(grid, startUsed);
     if (dbg) {
       console.error(
-        `solved=${!!solved} nodes=${st.nodes} probeTrials=${trials.used} unkAfterProp=${countUnk(grid)} ms=${Date.now() - tStart}`,
+        `solved=${!!solved} work=${work.used - startUsed} unkAfterProp=${countUnk(grid)} ms=${Date.now() - tStart}`,
       );
     }
     if (solved) return solved;
@@ -457,9 +467,10 @@ function gridText(puzzle: Puzzle, grid: Int8Array): string {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const work = { used: 0, max: GLOBAL_WORK_CAP };
 for (const id of readdirSync(I).sort()) {
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const grid = new Solver(puzzle).solve();
+  const grid = new Solver(puzzle, work).solve();
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
 }
