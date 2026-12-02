@@ -424,27 +424,13 @@ class Solver {
     const grid = new Int8Array(w * h).fill(UNKNOWN);
     rD.fill(1);
     cD.fill(1);
-    const dbg = !!process.env.NONO_DEBUG;
-    const tStart = dbg ? Date.now() : 0;
-    const countUnk = (g: Int8Array) => {
-      let u = 0;
-      for (let i = 0; i < w * h; i++) if (g[i] === UNKNOWN) u++;
-      return u;
-    };
     const res = this.propagate(grid, rD, cD);
-    if (dbg) console.error(`propagate res=${res} unk=${countUnk(grid)} ms=${Date.now() - tStart}`);
     if (res === 1) return grid;
     if (res < 0) return new Int8Array(w * h).fill(EMPTY); // cannot happen: every puzzle is solvable
     const pr = this.probe(grid, startUsed);
-    if (dbg) console.error(`root probe pr=${pr} work=${work.used - startUsed} unk=${countUnk(grid)} ms=${Date.now() - tStart}`);
     if (pr === 1) return grid;
     if (pr < 0) return new Int8Array(w * h).fill(EMPTY); // cannot happen
     const solved = this.search(grid, startUsed);
-    if (dbg) {
-      console.error(
-        `solved=${!!solved} work=${work.used - startUsed} unkAfterProp=${countUnk(grid)} ms=${Date.now() - tStart}`,
-      );
-    }
     if (solved) return solved;
     const out = new Int8Array(w * h);
     for (let i = 0; i < w * h; i++) out[i] = grid[i] === FILLED ? FILLED : EMPTY;
